@@ -190,12 +190,11 @@ pub async fn connect_side_stream(endpoint: &str, transport_kind: i32) -> Result<
 pub async fn bind_side_stream(plugin_id: &str, stream_id: &str) -> Result<LocalListener> {
     #[cfg(unix)]
     {
-        bind_side_stream_in(
-            &std::env::temp_dir(),
-            Path::new("/tmp"),
-            plugin_id,
-            stream_id,
-        )
+        // SAFETY: geteuid has no arguments and no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        let private_dir = Path::new("/tmp").join(format!("mesh-llm-{uid}"));
+        let dir = side_stream_dir(std::env::temp_dir(), &private_dir);
+        bind_side_stream_in(&dir, &private_dir, uid, plugin_id, stream_id)
     }
     #[cfg(windows)]
     {
@@ -214,14 +213,34 @@ pub async fn bind_side_stream(plugin_id: &str, stream_id: &str) -> Result<LocalL
     }
 }
 
+/// `temp_dir()` is the shared `/tmp` on Linux unless `$TMPDIR` is set, where
+/// another user could plant the socket path, so the private dir is used instead.
+#[cfg(unix)]
+fn side_stream_dir(temp_dir: PathBuf, private_dir: &Path) -> PathBuf {
+    if temp_dir == Path::new("/tmp") {
+        private_dir.to_path_buf()
+    } else {
+        temp_dir
+    }
+}
+
 #[cfg(unix)]
 fn bind_side_stream_in(
     dir: &Path,
     fallback_dir: &Path,
+    uid: u32,
     plugin_id: &str,
     stream_id: &str,
 ) -> Result<LocalListener> {
-    let path = side_stream_path(dir, fallback_dir, plugin_id, stream_id)?;
+    let mut path = side_stream_path(dir, fallback_dir, plugin_id, stream_id)?;
+    if path.parent() == Some(fallback_dir) && !ensure_private_dir(fallback_dir, uid) {
+        // Another user can create the dir first. Binding in /tmp as before is then no
+        // worse: they would still have to plant the socket path too.
+        let (Some(shared), Some(name)) = (fallback_dir.parent(), path.file_name()) else {
+            bail!("Side stream dir {} has no parent", fallback_dir.display());
+        };
+        path = shared.join(name);
+    }
     if path.exists() {
         let _ = std::fs::remove_file(&path);
     }
@@ -265,6 +284,23 @@ fn side_stream_path(
                 fallback_dir.join(&name).display()
             )
         })
+}
+
+/// `/tmp` is shared, so side streams use a per-user directory there like tmux's
+/// `/tmp/tmux-<uid>`, created on first use. Anything another user could have
+/// planted (another owner, group or other access, a symlink or a file) is refused.
+#[cfg(unix)]
+fn ensure_private_dir(dir: &Path, uid: u32) -> bool {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(_) => return false,
+    }
+    std::fs::symlink_metadata(dir).is_ok_and(|metadata| {
+        metadata.is_dir() && metadata.uid() == uid && metadata.mode() & 0o077 == 0
+    })
 }
 
 /// The same check `UnixListener::bind` runs, so it matches every platform's
@@ -402,6 +438,11 @@ mod side_stream_path_tests {
     }
 
     /// A new, empty directory of exactly `len` bytes; removed on drop.
+    fn uid() -> u32 {
+        // SAFETY: geteuid has no arguments and no preconditions.
+        unsafe { libc::geteuid() }
+    }
+
     struct TestDir {
         base: PathBuf,
         path: PathBuf,
@@ -420,7 +461,10 @@ mod side_stream_path_tests {
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .subsec_nanos();
-            let base = root.join(format!("s{}-{nanos}", std::process::id()));
+            // Tests run in parallel and macOS clocks tick in microseconds.
+            static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let base = root.join(format!("s{}-{nanos}-{n}", std::process::id()));
             // create_dir fails if it exists, so the drop never removes foreign files.
             std::fs::create_dir(&base).unwrap();
             let path = if len > base.as_os_str().len() + 1 {
@@ -489,18 +533,110 @@ mod side_stream_path_tests {
     async fn binds_a_uuid_stream_in_a_long_temp_dir() {
         let dir = TestDir::new(60);
         let unused = TestDir::new(0);
-        let listener = bind_side_stream_in(&dir.path, &unused.path, "demo", UUID).unwrap();
+        let listener = bind_side_stream_in(&dir.path, &unused.path, uid(), "demo", UUID).unwrap();
         let endpoint = PathBuf::from(listener.endpoint());
         assert!(is_hashed(&endpoint));
         assert_eq!(endpoint.parent(), Some(dir.path.as_path()));
     }
 
     #[tokio::test]
-    async fn binds_in_the_fallback_when_the_temp_dir_is_too_long() {
-        let fallback = TestDir::new(0);
-        let listener = bind_side_stream_in(&too_long_dir(), &fallback.path, "demo", UUID).unwrap();
+    async fn binds_in_a_private_fallback_when_the_temp_dir_is_too_long() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = TestDir::new(0);
+        let fallback = root.path.join("private");
+        let listener =
+            bind_side_stream_in(&too_long_dir(), &fallback, uid(), "demo", UUID).unwrap();
         let endpoint = PathBuf::from(listener.endpoint());
         assert!(is_hashed(&endpoint));
-        assert_eq!(endpoint.parent(), Some(fallback.path.as_path()));
+        assert_eq!(endpoint.parent(), Some(fallback.as_path()));
+        let mode = std::fs::metadata(&fallback).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+
+    #[test]
+    fn a_fallback_dir_open_to_others_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = TestDir::new(0);
+        let fallback = root.path.join("shared");
+        std::fs::create_dir(&fallback).unwrap();
+        std::fs::set_permissions(&fallback, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!ensure_private_dir(&fallback, uid()));
+    }
+
+    #[tokio::test]
+    async fn a_refused_fallback_dir_binds_next_to_it() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = TestDir::new(0);
+        let fallback = root.path.join("shared");
+        std::fs::create_dir(&fallback).unwrap();
+        std::fs::set_permissions(&fallback, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let listener =
+            bind_side_stream_in(&too_long_dir(), &fallback, uid(), "demo", UUID).unwrap();
+        let endpoint = PathBuf::from(listener.endpoint());
+        assert!(is_hashed(&endpoint));
+        assert_eq!(endpoint.parent(), Some(root.path.as_path()));
+    }
+
+    #[tokio::test]
+    async fn a_refused_private_temp_dir_binds_in_its_parent() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = TestDir::new(0);
+        let private = root.path.join("shared");
+        std::fs::create_dir(&private).unwrap();
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let listener = bind_side_stream_in(&private, &private, uid(), "demo", UUID).unwrap();
+        let endpoint = PathBuf::from(listener.endpoint());
+        assert!(!is_hashed(&endpoint));
+        assert_eq!(endpoint.parent(), Some(root.path.as_path()));
+    }
+
+    #[test]
+    fn a_fallback_dir_owned_by_another_user_is_refused() {
+        let root = TestDir::new(0);
+        let fallback = root.path.join("private");
+        assert!(ensure_private_dir(&fallback, uid()));
+        assert!(!ensure_private_dir(&fallback, uid().wrapping_add(1)));
+    }
+
+    #[test]
+    fn a_symlinked_fallback_dir_is_refused() {
+        let root = TestDir::new(0);
+        let target = root.path.join("target");
+        std::fs::create_dir(&target).unwrap();
+        let link = root.path.join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(!ensure_private_dir(&link, uid()));
+    }
+
+    #[test]
+    fn a_private_file_at_the_fallback_path_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = TestDir::new(0);
+        let file = root.path.join("file");
+        std::fs::write(&file, b"").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(!ensure_private_dir(&file, uid()));
+    }
+
+    #[test]
+    fn the_shared_tmp_is_replaced_by_the_private_dir() {
+        let private = Path::new("/tmp/mesh-llm-1000");
+        assert_eq!(side_stream_dir(PathBuf::from("/tmp"), private), private);
+        assert_eq!(side_stream_dir(PathBuf::from("/tmp/"), private), private);
+        let own = PathBuf::from("/var/folders/xy/T/");
+        assert_eq!(side_stream_dir(own.clone(), private), own);
+    }
+
+    #[test]
+    fn the_private_fallback_dir_is_reused() {
+        let root = TestDir::new(0);
+        let fallback = root.path.join("private");
+        assert!(ensure_private_dir(&fallback, uid()));
+        assert!(ensure_private_dir(&fallback, uid()));
     }
 }
