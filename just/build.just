@@ -100,3 +100,20 @@ package-openai-exchange-exemplar:
 test-openai-exchange-conformance: package-openai-exchange-exemplar
     @just with-lld cargo test -p mesh-llm-plugin --example openai-exchange-observer
     @just with-lld cargo test -p mesh-llm-host-runtime --lib --no-default-features installed_ -- --ignored --test-threads=1
+
+# Run an ignored perf or A/B test with -O3, lto=false, parallel CGUs, and kache (falling back to sccache).
+[unix]
+perf-test package test_name *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [[ -z "${CARGO_BUILD_RUSTC_WRAPPER:-}" ]]; then
+        if command -v kache >/dev/null 2>&1; then
+            export CARGO_BUILD_RUSTC_WRAPPER=kache
+        elif command -v sccache >/dev/null 2>&1; then
+            export CARGO_BUILD_RUSTC_WRAPPER=sccache
+        fi
+    fi
+    if [[ -f "mesh/crates/{{ package }}/tests/{{ test_name }}.rs" ]]; then
+        exec just with-lld cargo test --profile release-fast -p "{{ package }}" --test "{{ test_name }}" -- --ignored --nocapture {{ args }}
+    fi
+    exec just with-lld cargo test --profile release-fast -p "{{ package }}" --lib "{{ test_name }}" -- --ignored --nocapture {{ args }}
