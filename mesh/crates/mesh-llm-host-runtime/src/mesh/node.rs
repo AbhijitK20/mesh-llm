@@ -284,6 +284,7 @@ pub struct Node {
     pub(crate) local_endpoints: LocalEndpoints,
     /// A membership node: it keeps to the one mesh it was started for.
     pub(crate) is_membership: bool,
+    pub(crate) local_stream_mode: Arc<std::sync::atomic::AtomicU8>,
 }
 
 pub(crate) struct PeerDownReport {
@@ -890,6 +891,7 @@ impl Node {
             unsaved_owner_attestation: Arc::default(),
             local_endpoints: LocalEndpoints::default(),
             is_membership: false,
+            local_stream_mode: Arc::new(std::sync::atomic::AtomicU8::new(0)),
         }
     }
 
@@ -1002,6 +1004,23 @@ impl Node {
 impl Node {
     pub fn id(&self) -> EndpointId {
         self.endpoint.id()
+    }
+
+    pub(crate) fn local_stream_mode(&self) -> skippy_inference_api::LocalStreamMode {
+        match self
+            .local_stream_mode
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            1 => skippy_inference_api::LocalStreamMode::ExperimentalStreaming,
+            _ => skippy_inference_api::LocalStreamMode::Legacy,
+        }
+    }
+
+    pub(crate) fn set_local_stream_mode(&self, mode: skippy_inference_api::LocalStreamMode) {
+        self.local_stream_mode.store(
+            u8::from(mode.is_experimental_streaming()),
+            std::sync::atomic::Ordering::Release,
+        );
     }
 
     pub async fn role(&self) -> NodeRole {

@@ -20,6 +20,7 @@ type QuicBiStream = tokio::io::Join<iroh::endpoint::RecvStream, iroh::endpoint::
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TcpDisconnectWatch {
     Disconnected,
+    HalfClosed,
     PipelinedBytes,
 }
 
@@ -33,7 +34,7 @@ async fn wait_for_tcp_disconnect(stream: &TcpStream) -> TcpDisconnectWatch {
 
     let mut peeked = [0u8; 1];
     match stream.peek(&mut peeked).await {
-        Ok(0) => std::future::pending::<TcpDisconnectWatch>().await,
+        Ok(0) => TcpDisconnectWatch::HalfClosed,
         Err(_) => TcpDisconnectWatch::Disconnected,
         Ok(_) => TcpDisconnectWatch::PipelinedBytes,
     }
@@ -56,6 +57,7 @@ pub(crate) enum ClientStream {
     Tcp {
         stream: TcpStream,
         anthropic: bool,
+        read_half_closed: std::sync::atomic::AtomicBool,
     },
     Quic {
         stream: QuicBiStream,
@@ -108,6 +110,7 @@ impl From<TcpStream> for ClientStream {
         Self::Tcp {
             stream,
             anthropic: false,
+            read_half_closed: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -308,10 +311,22 @@ impl ClientStream {
             Self::Metadata { stream, .. } => Box::pin(stream.wait_for_response_disconnect()).await,
             Self::Observed { stream, .. } => Box::pin(stream.wait_for_response_disconnect()).await,
             Self::Prefixed { stream, .. } => Box::pin(stream.wait_for_response_disconnect()).await,
-            Self::Tcp { stream, .. } => match wait_for_tcp_disconnect(stream).await {
-                TcpDisconnectWatch::Disconnected => true,
-                TcpDisconnectWatch::PipelinedBytes => std::future::pending::<bool>().await,
-            },
+            Self::Tcp {
+                stream,
+                read_half_closed,
+                ..
+            } => {
+                if read_half_closed.load(std::sync::atomic::Ordering::Relaxed) {
+                    return std::future::pending::<bool>().await;
+                }
+                match wait_for_tcp_disconnect(stream).await {
+                    TcpDisconnectWatch::Disconnected => true,
+                    TcpDisconnectWatch::HalfClosed | TcpDisconnectWatch::PipelinedBytes => {
+                        read_half_closed.store(true, std::sync::atomic::Ordering::Relaxed);
+                        std::future::pending::<bool>().await
+                    }
+                }
+            }
             Self::Quic { stream, .. } => match stream.writer().stopped().await {
                 Ok(Some(_)) | Err(_) => true,
                 Ok(None) => std::future::pending::<bool>().await,

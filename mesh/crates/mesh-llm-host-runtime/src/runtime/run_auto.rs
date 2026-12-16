@@ -725,6 +725,7 @@ pub(super) async fn start_run_auto_node_and_plugins(
         identity: None,
     })
     .await?;
+    node.set_local_stream_mode(options.local_stream_mode);
     node.set_swarm_capture_recorder(swarm_capture);
     release_attestation::attach_to_node(&node, release_attestation::load_for_current_binary())
         .await;

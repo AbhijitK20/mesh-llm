@@ -100,6 +100,7 @@ impl SkippyModelHandle {
                 runtime_events::SkippySessionRuntimeEventObserver::new(),
             )),
             receipts: options.receipts.clone().map(Into::into),
+            local_stream_mode: options.local_stream_mode,
         };
         let embedded_args = options.embedded_openai.unwrap_or_else(|| {
             resolver::ResolvedEmbeddedOpenAiArgs::direct_single_stage_defaults(
@@ -171,6 +172,7 @@ impl SkippyModelHandle {
                 telemetry_level: telemetry.level,
                 session_lifecycle_observer: Some(session_observer),
                 receipts: None,
+                local_stream_mode: skippy_inference_api::LocalStreamMode::Legacy,
             },
             embedded_args,
             hook_policy,

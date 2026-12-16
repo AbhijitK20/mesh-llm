@@ -129,9 +129,7 @@ impl Node {
         let runtime_data_collector = crate::runtime_data::RuntimeDataCollector::new();
         let runtime_data_producer = routing_runtime_data_producer(&runtime_data_collector);
 
-        let owner_keypair = owner_config
-            .as_ref()
-            .and_then(|config| config.keypair.clone());
+        let owner_keypair = owner_config.as_ref().and_then(|c| c.keypair.clone());
         let policy = StartupPolicies::new(owner_config.as_ref());
 
         let node = Node {
@@ -261,6 +259,7 @@ impl Node {
             unsaved_owner_attestation: Arc::default(),
             local_endpoints: LocalEndpoints::default(),
             is_membership: false,
+            local_stream_mode: Arc::new(std::sync::atomic::AtomicU8::new(0)),
         };
 
         node.maybe_start_control_listener(

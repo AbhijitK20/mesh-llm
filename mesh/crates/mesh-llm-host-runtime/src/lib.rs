@@ -128,7 +128,7 @@ pub fn configure_hf_tls_provider() {
 }
 
 pub use runtime::{
-    MeshGuardrailMode, RuntimeOptions, RuntimeSurface, ServingStrategy,
+    LocalStreamMode, MeshGuardrailMode, RuntimeOptions, RuntimeSurface, ServingStrategy,
     console_session_mode_for_runtime_surface,
 };
 
@@ -767,4 +767,11 @@ async fn plugin_mode_skips_malformed_host_config() {
     initialize_host_runtime_for_options(&plugin)
         .await
         .expect("plugin mode should not load host config");
+}
+
+#[doc(hidden)]
+pub mod __local_stream_bench {
+    pub use crate::network::openai::response::local_stream_bench::{
+        LocalStreamBenchHarness, LocalStreamBenchSample,
+    };
 }

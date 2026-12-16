@@ -117,7 +117,7 @@ pub(crate) use self::model_reconciliation::{
     ModelTargetReconciliationPolicy, ModelTargetReconciliationState, current_time_secs,
     plan_model_target_reconciliation,
 };
-pub use self::options::{MeshGuardrailMode, RuntimeOptions, RuntimeSurface};
+pub use self::options::{LocalStreamMode, MeshGuardrailMode, RuntimeOptions, RuntimeSurface};
 use self::proxy::{api_proxy, bootstrap_proxy};
 use mesh_llm_events::{ConsoleSessionMode, sort_dashboard_endpoint_rows};
 pub(crate) use mesh_llm_node::serving::{UnloadOptions, UnloadTarget};
